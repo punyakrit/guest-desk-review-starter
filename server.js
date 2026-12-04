@@ -27,6 +27,17 @@ async function readBody(req) {
   catch { throw Object.assign(new Error('Send a JSON object.'), { status: 400 }); }
 }
 
+// snoozeUntil hides a request only when it is a full ISO date-time with a time zone (Z or ±hh:mm) still in the future.
+// Date.parse alone also accepts other formats, reads times without a zone as server-local, and rolls 30 Feb into March.
+const isoDateTime = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+function isIsoDateTime(value) {
+  return typeof value === 'string' && isoDateTime.test(value)
+    && new Date(`${value.slice(0, 10)}T00:00:00Z`).toISOString().startsWith(value.slice(0, 10));
+}
+function isSnoozed({ snoozeUntil: value }, now) {
+  return isIsoDateTime(value) && Date.parse(value) > now;
+}
+
 // A new server starts with independent fictional records. A browser reload keeps changes;
 // restarting the process resets them. The exercise does not need a database or credentials.
 export function createStarterServer({ requests = seed } = {}) {
@@ -44,16 +55,21 @@ export function createStarterServer({ requests = seed } = {}) {
       }
       if (req.method === 'GET' && pathname === '/api/next-request') {
         const rank = { urgent: 0, normal: 1, low: 2 };
-        const open = records.filter(item => item.status === 'open').toSorted((a, b) => rank[a.urgency] - rank[b.urgency]
+        const now = Date.now();
+        const open = records.filter(item => item.status === 'open');
+        const ready = open.filter(item => !isSnoozed(item, now)).toSorted((a, b) => rank[a.urgency] - rank[b.urgency]
           || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-        const [request = null, runnerUp] = open;
-        let reason = 'No open requests remain.';
+        const [request = null, runnerUp] = ready;
+        const snoozed = open.length - ready.length;
+        const snoozedText = `${snoozed} snoozed request${snoozed === 1 ? '' : 's'}`;
+        let reason = snoozed ? `No open requests are ready; ${snoozedText} skipped.` : 'No open requests remain.';
         if (request) {
-          const peers = open.filter(item => item.urgency === request.urgency).length;
+          const peers = ready.filter(item => item.urgency === request.urgency).length;
           const higher = Object.keys(rank).filter(urgency => rank[urgency] < rank[request.urgency]);
           reason = peers === 1 ? `The only open ${request.urgency} request.` : `Oldest of ${peers} open ${request.urgency} requests.`;
           if (higher.length) reason += ` No ${higher.join(' or ')} requests are open.`;
           if (runnerUp?.urgency === request.urgency && runnerUp.createdAt === request.createdAt) reason += ` ${runnerUp.id} arrived at the same time; the lower ID goes first.`;
+          if (snoozed) reason += ` Not counting ${snoozedText}.`;
         }
         return json(res, 200, { request, reason });
       }
@@ -65,8 +81,13 @@ export function createStarterServer({ requests = seed } = {}) {
         const record = records.find(item => item.id === match[1]);
         if (!record) return json(res, 404, { error: 'Request not found.' });
         const body = await readBody(req);
-        if (!body || Array.isArray(body) || !['open', 'resolved'].includes(body.status)) return json(res, 400, { error: 'Status must be open or resolved.' });
-        record.status = body.status;
+        // A body may change status, snoozeUntil (null clears it) or both. Everything is checked before anything changes.
+        if (!body || typeof body !== 'object' || Array.isArray(body) || !('status' in body || 'snoozeUntil' in body)) return json(res, 400, { error: 'Send a status, a snoozeUntil, or both.' });
+        if ('status' in body && !['open', 'resolved'].includes(body.status)) return json(res, 400, { error: 'Status must be open or resolved.' });
+        if ('snoozeUntil' in body && body.snoozeUntil !== null && !isIsoDateTime(body.snoozeUntil)) return json(res, 400, { error: 'snoozeUntil must be an ISO date-time with a time zone, such as 2026-12-05T10:00:00Z, or null.' });
+        if ('status' in body) record.status = body.status;
+        if (body.snoozeUntil === null) delete record.snoozeUntil;
+        else if ('snoozeUntil' in body) record.snoozeUntil = body.snoozeUntil;
         return json(res, 200, { request: record });
       }
       return json(res, 404, { error: 'This route is not available.' });
