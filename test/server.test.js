@@ -44,3 +44,69 @@ test('an empty inbox remains a successful response', async t => {
   const call = await fixture(t, { requests: [] });
   assert.deepEqual(await (await call('/api/requests')).json(), { requests: [] });
 });
+
+// Next-request fixtures never list the expected winner first, so returning the first record cannot pass.
+const guestRequest = (id, urgency, createdAt, status = 'open') => ({ id, guest: 'Test', room: '100', title: `Request ${id}`, detail: 'Fictional test request.', urgency, status, createdAt });
+
+async function nextRequest(call) {
+  const response = await call('/api/next-request');
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+async function markHandled(call, id) {
+  assert.equal((await call(`/api/requests/${id}`, { method: 'PATCH', body: '{"status":"resolved"}' })).status, 200);
+}
+
+test('next-request skips resolved requests, even one that would win every rule', async t => {
+  const call = await fixture(t, { requests: [
+    guestRequest('GD-300', 'low', '2026-11-03T09:00:00Z'),
+    guestRequest('GD-001', 'urgent', '2026-11-01T00:00:00Z', 'resolved'),
+  ] });
+  assert.equal((await nextRequest(call)).request.id, 'GD-300');
+
+  const seeded = await fixture(t);
+  assert.equal((await nextRequest(seeded)).request.id, 'GD-103'); // GD-104 is older and urgent, but already resolved
+  await markHandled(seeded, 'GD-103');
+  const { request } = await nextRequest(seeded);
+  assert.equal(request.id, 'GD-105');
+  assert.equal(request.status, 'open');
+});
+
+test('next-request ranks urgent, then normal, then low, ahead of age', async t => {
+  const low = guestRequest('GD-201', 'low', '2026-11-01T08:00:00Z');
+  const normal = guestRequest('GD-202', 'normal', '2026-11-02T08:00:00Z');
+  const urgent = guestRequest('GD-203', 'urgent', '2026-11-03T08:00:00Z');
+  assert.equal((await nextRequest(await fixture(t, { requests: [low, normal, urgent] }))).request.id, 'GD-203');
+  const result = await nextRequest(await fixture(t, { requests: [low, normal] }));
+  assert.equal(result.request.id, 'GD-202');
+  assert.match(result.reason, /No urgent requests are open/);
+});
+
+test('next-request picks the oldest request within one urgency', async t => {
+  const call = await fixture(t, { requests: [
+    guestRequest('GD-401', 'normal', '2026-11-03T09:00:00Z'),
+    guestRequest('GD-402', 'normal', '2026-11-03T08:00:00Z'),
+  ] });
+  const { request, reason } = await nextRequest(call);
+  assert.equal(request.id, 'GD-402'); // older wins even with the higher ID
+  assert.match(reason, /Oldest of 2 open normal requests/);
+});
+
+test('next-request breaks an exact time tie by ascending ID', async t => {
+  const call = await fixture(t, { requests: [
+    guestRequest('GD-502', 'urgent', '2026-11-03T08:30:00Z'),
+    guestRequest('GD-501', 'urgent', '2026-11-03T08:30:00Z'),
+  ] });
+  const { request, reason } = await nextRequest(call);
+  assert.equal(request.id, 'GD-501');
+  assert.match(reason, /GD-502 arrived at the same time/);
+});
+
+test('next-request returns request null with a reason when nothing is open', async t => {
+  const emptyQueue = { request: null, reason: 'No open requests remain.' };
+  assert.deepEqual(await nextRequest(await fixture(t, { requests: [] })), emptyQueue);
+  const call = await fixture(t);
+  for (let i = 0; i < 5; i++) await markHandled(call, (await nextRequest(call)).request.id);
+  assert.deepEqual(await nextRequest(call), emptyQueue);
+});

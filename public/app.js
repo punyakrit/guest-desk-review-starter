@@ -49,14 +49,15 @@ function showError(error) {
 async function load() {
   if (busy) return;
   busy = true; $('status').textContent = 'Refreshing your inbox…'; $('error').hidden = true; render();
-  try { records = (await api('/api/requests')).requests; await loadRecommendation(); }
+  try { records = (await api('/api/requests')).requests; }
   catch (error) { showError(error); }
-  finally { busy = false; $('status').textContent = ''; render(); }
+  // The recommendation loads even if the inbox failed, so its card never stays on "Finding…".
+  finally { await loadRecommendation(); busy = false; $('status').textContent = ''; render(); }
 }
 
 async function update(item) {
   if (busy) return;
-  busy = true; $('error').hidden = true; render();
+  busy = true; $('error').hidden = true; $('status').textContent = ''; render();
   try {
     await api(`/api/requests/${encodeURIComponent(item.id)}`, { method: 'PATCH', body: JSON.stringify({ status: item.status === 'open' ? 'resolved' : 'open' }) });
     records = (await api('/api/requests')).requests;
@@ -72,6 +73,7 @@ void load();
 
 async function loadRecommendation() {
   $('next-status').textContent = 'Finding the next request…';
+  $('next-meta').replaceChildren();
   $('next-reason').textContent = '';
   $('next-error').hidden = true;
   $('handle-next').hidden = true;
@@ -80,6 +82,7 @@ async function loadRecommendation() {
     const result = await api('/api/next-request');
     recommendation = result.request;
     $('next-status').textContent = recommendation ? recommendation.title : 'All caught up.';
+    if (recommendation) $('next-meta').replaceChildren(text('span', `${recommendation.guest} · Room ${recommendation.room}`), text('span', recommendation.urgency, `pill ${recommendation.urgency}`));
     $('next-reason').textContent = result.reason;
     $('handle-next').hidden = !recommendation;
   } catch (error) {

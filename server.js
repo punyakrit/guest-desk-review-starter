@@ -44,9 +44,18 @@ export function createStarterServer({ requests = seed } = {}) {
       }
       if (req.method === 'GET' && pathname === '/api/next-request') {
         const rank = { urgent: 0, normal: 1, low: 2 };
-        const request = records.toSorted((a, b) => rank[a.urgency] - rank[b.urgency]
-          || a.createdAt.localeCompare(b.createdAt) || b.id.localeCompare(a.id))[0] || null;
-        return json(res, 200, { request, reason: request ? 'Highest urgency, then oldest request.' : 'No open requests remain.' });
+        const open = records.filter(item => item.status === 'open').toSorted((a, b) => rank[a.urgency] - rank[b.urgency]
+          || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+        const [request = null, runnerUp] = open;
+        let reason = 'No open requests remain.';
+        if (request) {
+          const peers = open.filter(item => item.urgency === request.urgency).length;
+          const higher = Object.keys(rank).filter(urgency => rank[urgency] < rank[request.urgency]);
+          reason = peers === 1 ? `The only open ${request.urgency} request.` : `Oldest of ${peers} open ${request.urgency} requests.`;
+          if (higher.length) reason += ` No ${higher.join(' or ')} requests are open.`;
+          if (runnerUp?.urgency === request.urgency && runnerUp.createdAt === request.createdAt) reason += ` ${runnerUp.id} arrived at the same time; the lower ID goes first.`;
+        }
+        return json(res, 200, { request, reason });
       }
       if (req.method === 'GET' && pathname === '/api/requests') {
         return json(res, 200, { requests: records.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)) });
